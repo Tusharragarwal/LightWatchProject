@@ -7,7 +7,7 @@ variable "subscription_id" {
 variable "resource_group_name" {
   description = "Existing trainer-assigned resource group"
   type        = string
-  default     = "35"
+  default     = "RG-Birlasoft35"
 }
 
 variable "location" {
