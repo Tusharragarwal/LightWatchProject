@@ -1,0 +1,20 @@
+subscription_id = "REPLACE_WITH_APPROVED_SUBSCRIPTION_ID"
+
+resource_group_name = "35"
+
+# Placeholder only. Confirm the trainer-approved Azure region.
+location = "centralindia"
+
+project_name = "lightwatch"
+environment  = "dev"
+
+# Confirm the approved SKU before deployment.
+vm_size = "REPLACE_WITH_APPROVED_VM_SIZE"
+
+admin_username = "lightwatchadmin"
+
+# Replace with your actual SSH public key.
+ssh_public_key = "REPLACE_WITH_SSH_PUBLIC_KEY"
+
+# Replace with trainer-approved team IP/CIDR.
+ssh_allowed_cidr = "REPLACE_WITH_APPROVED_IP/32"
