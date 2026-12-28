@@ -1,6 +1,6 @@
 subscription_id = "REPLACE_WITH_APPROVED_SUBSCRIPTION_ID"
 
-resource_group_name = "35"
+resource_group_name = "RG-Birlasoft35"
 
 # Placeholder only. Confirm the trainer-approved Azure region.
 location = "centralindia"
