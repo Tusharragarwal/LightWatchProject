@@ -177,81 +177,147 @@ jobs:
             --auth-mode login \
             --overwrite true
 
-      - name: Prepare SSH connection
+      # 5. DEPLOY THROUGH AZURE RUN COMMAND
+      - name: Deploy application using VM Managed Identity
+        id: vmdeploy
         env:
-          VM_SSH_PRIVATE_KEY: ${{ secrets.VM_SSH_PRIVATE_KEY }}
-          VM_HOST: ${{ vars.VM_HOST }}
+          RELEASE_SHA: ${{ github.sha }}
+          STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+          STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+          VM_IDENTITY_CLIENT_ID: a7e2ef8a-ca54-4fb0-9d8c-0f6d8b84fde0
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$VM_SSH_PRIVATE_KEY" > ~/.ssh/lightwatch_key
-          chmod 600 ~/.ssh/lightwatch_key
-          ssh-keyscan -H "$VM_HOST" >> ~/.ssh/known_hosts
-
-      - name: Copy release to Azure VM
-        env:
-          VM_HOST: ${{ vars.VM_HOST }}
-          VM_USER: ${{ vars.VM_USER }}
-        run: |
-          scp -i ~/.ssh/lightwatch_key \
-            lightwatch-v1.zip \
-            "$VM_USER@$VM_HOST:/tmp/lightwatch-v1-${GITHUB_SHA}.zip"
-
-      - name: Deploy application with rollback protection
-        env:
-          VM_HOST: ${{ vars.VM_HOST }}
-          VM_USER: ${{ vars.VM_USER }}
-        run: |
-          ssh -i ~/.ssh/lightwatch_key "$VM_USER@$VM_HOST" \
-            "RELEASE_SHA='${GITHUB_SHA}' bash -s" <<'REMOTE'
+          cat > /tmp/lightwatch-deploy.sh <<'REMOTE'
+          #!/bin/bash
           set -Eeuo pipefail
 
+          RELEASE_SHA="__RELEASE_SHA__"
+          STORAGE_ACCOUNT="__STORAGE_ACCOUNT__"
+          STORAGE_CONTAINER="__STORAGE_CONTAINER__"
+          IDENTITY_CLIENT_ID="__IDENTITY_CLIENT_ID__"
+
+          WORK_DIR="/tmp/lightwatch-deploy-$RELEASE_SHA"
           RELEASE_DIR="/var/www/lightwatch/releases/$RELEASE_SHA"
           PREVIOUS_DIR="/var/www/lightwatch/previous-$RELEASE_SHA"
-          ZIP_FILE="/tmp/lightwatch-v1-$RELEASE_SHA.zip"
 
-          sudo mkdir -p /var/www/lightwatch/releases
-          sudo mkdir -p "$RELEASE_DIR"
+          mkdir -p "$WORK_DIR"
+          mkdir -p /var/www/lightwatch/releases
 
-          sudo unzip -oq "$ZIP_FILE" -d "$RELEASE_DIR"
+          echo "Logging in using VM Managed Identity..."
+          az login --identity \
+            --client-id "$IDENTITY_CLIENT_ID" \
+            --allow-no-subscriptions >/dev/null
+
+          echo "Downloading release from Azure Blob..."
+
+          az storage blob download \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$STORAGE_CONTAINER" \
+            --name "releases/$RELEASE_SHA/lightwatch-v1.zip" \
+            --file "$WORK_DIR/lightwatch-v1.zip" \
+            --auth-mode login \
+            --only-show-errors
+
+          az storage blob download \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$STORAGE_CONTAINER" \
+            --name "releases/$RELEASE_SHA/lightwatch-v1.zip.sha256" \
+            --file "$WORK_DIR/lightwatch-v1.zip.sha256" \
+            --auth-mode login \
+            --only-show-errors
+
+          echo "Verifying SHA256..."
+          cd "$WORK_DIR"
+          sha256sum -c lightwatch-v1.zip.sha256
+
+          echo "Extracting release..."
+          rm -rf "$RELEASE_DIR"
+          mkdir -p "$RELEASE_DIR"
+          unzip -oq lightwatch-v1.zip -d "$RELEASE_DIR"
 
           test -f "$RELEASE_DIR/site/index.html"
           test -f "$RELEASE_DIR/site/health.json"
 
-          sudo rm -rf "$PREVIOUS_DIR"
+          echo "Saving previous website..."
+          rm -rf "$PREVIOUS_DIR"
 
           if [ -e /var/www/html ] || [ -L /var/www/html ]; then
-            sudo mv /var/www/html "$PREVIOUS_DIR"
+            mv /var/www/html "$PREVIOUS_DIR"
           fi
 
-          sudo ln -s "$RELEASE_DIR/site" /var/www/html
-
-          if ! sudo nginx -t; then
-            sudo rm -f /var/www/html
+          restore_previous() {
+            rm -f /var/www/html
             if [ -e "$PREVIOUS_DIR" ] || [ -L "$PREVIOUS_DIR" ]; then
-              sudo mv "$PREVIOUS_DIR" /var/www/html
+              mv "$PREVIOUS_DIR" /var/www/html
             fi
+            nginx -t
+            systemctl reload nginx
+          }
+
+          echo "Activating new release..."
+          ln -s "$RELEASE_DIR/site" /var/www/html
+
+          chown -R www-data:www-data "$RELEASE_DIR"
+
+          if ! nginx -t; then
+            echo "Nginx validation failed. Restoring previous release."
+            restore_previous
             exit 1
           fi
 
-          sudo chown -R www-data:www-data "$RELEASE_DIR"
-          sudo systemctl reload nginx
+          systemctl reload nginx
 
-          if ! curl --fail --silent http://127.0.0.1/health.json; then
-            sudo rm -f /var/www/html
-            if [ -e "$PREVIOUS_DIR" ] || [ -L "$PREVIOUS_DIR" ]; then
-              sudo mv "$PREVIOUS_DIR" /var/www/html
+          echo "Checking website health..."
+          HEALTH_OK=false
+
+          for i in {1..10}; do
+            if curl --fail --silent http://127.0.0.1/health.json; then
+              HEALTH_OK=true
+              break
             fi
-            sudo nginx -t
-            sudo systemctl reload nginx
+            sleep 3
+          done
+
+          if [ "$HEALTH_OK" != "true" ]; then
+            echo "Health check failed. Rolling back."
+            restore_previous
             exit 1
           fi
 
-          echo "Deployment successful"
+          echo "Deployment successful: $RELEASE_SHA"
           REMOTE
 
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("/tmp/lightwatch-deploy.sh")
+          script = path.read_text()
+
+          replacements = {
+              "__RELEASE_SHA__": os.environ["RELEASE_SHA"],
+              "__STORAGE_ACCOUNT__": os.environ["STORAGE_ACCOUNT"],
+              "__STORAGE_CONTAINER__": os.environ["STORAGE_CONTAINER"],
+              "__IDENTITY_CLIENT_ID__": os.environ["VM_IDENTITY_CLIENT_ID"],
+          }
+
+          for old, new in replacements.items():
+              script = script.replace(old, new)
+
+          path.write_text(script)
+          PY
+
+          SCRIPT_B64=$(base64 -w 0 /tmp/lightwatch-deploy.sh)
+
+          az vm run-command invoke \
+            --resource-group RG-Birlasoft35 \
+            --name lightwatch-dev-vm \
+            --command-id RunShellScript \
+            --scripts "echo '$SCRIPT_B64' | base64 -d > /tmp/lightwatch-deploy.sh && bash /tmp/lightwatch-deploy.sh"
+
+      # 6. EXTERNAL HEALTH CHECK
       - name: External website health check
         env:
-          VM_HOST: ${{ vars.VM_HOST }}
+          VM_HOST: 20.192.24.125
         run: |
           for i in {1..10}; do
             if curl --fail --silent "http://$VM_HOST/health.json"; then
@@ -264,25 +330,27 @@ jobs:
           echo "Website health check failed"
           exit 1
 
+      # 7. ROLLBACK THROUGH AZURE RUN COMMAND
       - name: Rollback failed deployment
-        if: failure()
+        if: failure() && steps.vmdeploy.outcome == 'success'
         env:
-          VM_HOST: ${{ vars.VM_HOST }}
-          VM_USER: ${{ vars.VM_USER }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
-          ssh -i ~/.ssh/lightwatch_key "$VM_USER@$VM_HOST" \
-            "RELEASE_SHA='${GITHUB_SHA}' bash -s" <<'REMOTE'
-          set -e
+          az vm run-command invoke \
+            --resource-group RG-Birlasoft35 \
+            --name lightwatch-dev-vm \
+            --command-id RunShellScript \
+            --scripts "
+              set -e
+              PREVIOUS_DIR='/var/www/lightwatch/previous-$RELEASE_SHA'
 
-          PREVIOUS_DIR="/var/www/lightwatch/previous-$RELEASE_SHA"
-
-          if [ -e "$PREVIOUS_DIR" ] || [ -L "$PREVIOUS_DIR" ]; then
-            sudo rm -f /var/www/html
-            sudo mv "$PREVIOUS_DIR" /var/www/html
-            sudo nginx -t
-            sudo systemctl reload nginx
-            echo "Previous release restored"
-          else
-            echo "No previous release available for rollback"
-          fi
-          REMOTE
+              if [ -e \"\$PREVIOUS_DIR\" ] || [ -L \"\$PREVIOUS_DIR\" ]; then
+                rm -f /var/www/html
+                mv \"\$PREVIOUS_DIR\" /var/www/html
+                nginx -t
+                systemctl reload nginx
+                echo 'Previous release restored successfully'
+              else
+                echo 'No previous release available for rollback'
+              fi
+            "
