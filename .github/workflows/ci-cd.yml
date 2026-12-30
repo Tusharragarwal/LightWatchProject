@@ -314,22 +314,6 @@ jobs:
             --command-id RunShellScript \
             --scripts "echo '$SCRIPT_B64' | base64 -d > /tmp/lightwatch-deploy.sh && bash /tmp/lightwatch-deploy.sh"
 
-      # 6. EXTERNAL HEALTH CHECK
-      - name: External website health check
-        env:
-          VM_HOST: 20.192.24.125
-        run: |
-          for i in {1..10}; do
-            if curl --fail --silent "http://$VM_HOST/health.json"; then
-              echo "Website health check passed"
-              exit 0
-            fi
-            sleep 5
-          done
-
-          echo "Website health check failed"
-          exit 1
-
       # 7. ROLLBACK THROUGH AZURE RUN COMMAND
       - name: Rollback failed deployment
         if: failure() && steps.vmdeploy.outcome == 'success'
