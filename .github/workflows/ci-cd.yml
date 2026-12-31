@@ -289,6 +289,9 @@ jobs:
           nginx -t
           systemctl reload nginx
 
+          echo "INTENTIONAL FAILURE: Testing automatic rollback..."
+          false
+
           echo "Checking website health..."
           HEALTH_OK=false
 
