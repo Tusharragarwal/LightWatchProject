@@ -311,6 +311,7 @@ jobs:
           echo "Deployment successful: $RELEASE_SHA"
           ROLLBACK_ARMED=false
           trap - ERR
+          echo "LIGHTWATCH_DEPLOYMENT_SUCCESS"
           REMOTE
 
           python3 - <<'PY'
@@ -335,8 +336,18 @@ jobs:
 
           SCRIPT_B64=$(base64 -w 0 /tmp/lightwatch-deploy.sh)
 
-          az vm run-command invoke \
+          RUN_COMMAND_RESULT=$(az vm run-command invoke \
             --resource-group RG-Birlasoft35 \
             --name lightwatch-dev-vm \
             --command-id RunShellScript \
-            --scripts "echo '$SCRIPT_B64' | base64 -d > /tmp/lightwatch-deploy.sh && bash /tmp/lightwatch-deploy.sh"
+            --scripts "echo '$SCRIPT_B64' | base64 -d > /tmp/lightwatch-deploy.sh && bash /tmp/lightwatch-deploy.sh" \
+            -o json)
+
+          echo "$RUN_COMMAND_RESULT"
+
+          if ! grep -q "LIGHTWATCH_DEPLOYMENT_SUCCESS" <<< "$RUN_COMMAND_RESULT"; then
+            echo "ERROR: Remote deployment failed. Check rollback output above."
+            exit 1
+          fi
+
+          echo "Remote deployment completed successfully."
